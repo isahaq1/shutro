@@ -482,6 +482,36 @@ interface Pending {
 
 const prototypes = new WeakMap<AnyModel, typeof RecordSetImpl>();
 
+/**
+ * The related ids of a prefetch group, per field, worked out once: reading a relation of each of n records loaded
+ * together used to gather the whole group's related ids on every read — n × n (found by Kosh at 5 000 people a
+ * day). The gathered group is a prefetch hint; it is gathered again when a record's own related ids are not in
+ * it (a write changed them), so it never leaves the record's own out.
+ */
+const relatedGroups = new WeakMap<
+  Group,
+  Map<string, { readonly group: Group; readonly has: Set<number> }>
+>();
+
+function relatedGroupOf(
+  group: Group,
+  key: string,
+  own: readonly number[],
+  gather: () => readonly number[],
+): Group {
+  let byKey = relatedGroups.get(group);
+  if (byKey === undefined) {
+    byKey = new Map();
+    relatedGroups.set(group, byKey);
+  }
+  const known = byKey.get(key);
+  if (known !== undefined && own.every((id) => known.has.has(id))) return known.group;
+  const ids = gather();
+  const made = { group: { ids }, has: new Set(ids) };
+  byKey.set(key, made);
+  return made.group;
+}
+
 /** @internal Runtime recordset. Typed through `RecordSet` / `Rec` / `PendingSet` (types.ts). */
 class RecordSetImpl {
   readonly env: Env;
@@ -775,14 +805,17 @@ class RecordSetImpl {
           parents: group,
         });
       }
-      const groupChildren = group.flatMap(
-        (p) => (valuesOf(cache, this.modelName, p)?.get(key) as number[] | undefined) ?? [],
-      );
+      const gather = () =>
+        group.flatMap(
+          (p) => (valuesOf(cache, this.modelName, p)?.get(key) as number[] | undefined) ?? [],
+        );
       return new (recordClass(target.model))(
         this.env,
         target,
         children,
-        { ids: groupChildren },
+        this.#group === undefined
+          ? { ids: gather() }
+          : relatedGroupOf(this.#group, key, children, gather),
         undefined,
       );
     }
@@ -808,7 +841,7 @@ class RecordSetImpl {
       if (raw === null) return null;
       const target = this.#loader.registry.get(targetOf(field) ?? '');
       const group = this.#group?.ids ?? [id];
-      const targetIds = [
+      const gather = () => [
         ...new Set(
           group
             .map((p) => valuesOf(cache, this.modelName, p)?.get(key))
@@ -816,7 +849,15 @@ class RecordSetImpl {
         ),
       ];
       const Ctor = recordClass(target.model);
-      return new Ctor(this.env, target, [raw as number], { ids: targetIds }, undefined);
+      return new Ctor(
+        this.env,
+        target,
+        [raw as number],
+        this.#group === undefined
+          ? { ids: gather() }
+          : relatedGroupOf(this.#group, key, [raw as number], gather),
+        undefined,
+      );
     }
     if (field.kind === 'monetary') {
       if (raw === null) return null;

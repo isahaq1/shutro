@@ -285,6 +285,34 @@ describe('load, prefetch and the identity map', () => {
     );
   });
 
+  test('a relation read on every record of a group is gathered once, and again after a write moves it', async () => {
+    const { result } = await counted(async (env) => {
+      const orders = await env.model('sale.order').search({ order: ['name'] });
+      const loaded = await orders.load({ partner: ['name'] });
+      // Read on every record: one prefetch group of partners, worked out once.
+      const names = loaded.map((o) => o.partner.name);
+      const [newcomer] = (await env.model('res.partner').create([{ name: 'Initech' }])).ids;
+      const first = loaded.first();
+      const original = first.partner.id;
+      await env
+        .model('sale.order')
+        .browse([first.id])
+        .write({ partner: newcomer } as never);
+      // The record now points at a partner the remembered group does not have: gathered again, and loadable.
+      const moved = await first.partner.load(['name']);
+      const again = loaded.first().partner.name;
+      // Put back: the next tests read the orders as they were.
+      await env
+        .model('sale.order')
+        .browse([first.id])
+        .write({ partner: original } as never);
+      return { names, moved: moved.first().name, again };
+    });
+    expect(result.names.length).toBeGreaterThan(1);
+    expect(result.moved).toBe('Initech');
+    expect(result.again).toBe('Initech');
+  });
+
   test('loading again what is cached issues no query; the identity map is shared across paths', async () => {
     const { result, queries } = await counted(async (env) => {
       const orders = await env
