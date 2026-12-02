@@ -143,3 +143,39 @@ describe('manual, gapless numbering', () => {
     expect(events).toEqual(['first:INV/2026/05/0001', 'second:waiting', 'second:INV/2026/05/0001']);
   });
 });
+
+describe('many numbering at once (Kosh request #45)', () => {
+  test('more transactions than the pool holds each get a number: none waits on a connection held by another', async () => {
+    // A pool of 2 and 8 transactions at once, each holding its connection while it numbers: from the main pool,
+    // the numbers would wait for a connection none of them gives back.
+    const small = createDriver({ url: pg.url, max: 2, parseNumeric: toDecimal });
+    const crowded = createShutro({ driver: small, registry });
+    try {
+      // The tables made on first use too: the 8 must not race to make them.
+      await driver.query({
+        text: 'DROP TABLE IF EXISTS shutro_sequence_format, shutro_sequence',
+        params: [],
+      });
+      const names = await Promise.race([
+        Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            crowded.run({ user: 1, company: 2, companies: [1, 2] }, async (env) => {
+              const [order] = await env.model('sale.order').create([{ note: `crowd ${i}` }]);
+              await sleep(50); // still holding the connection
+              return String(order?.name);
+            }),
+          ),
+        ),
+        sleep(20_000).then(() => {
+          throw new Error('the numbering waited on the pool');
+        }),
+      ]);
+      expect(new Set(names).size).toBe(8);
+      expect([...names].sort()).toEqual(
+        Array.from({ length: 8 }, (_, i) => `SO/${String(i + 1).padStart(5, '0')}`),
+      );
+    } finally {
+      await small.end();
+    }
+  }, 60_000);
+});

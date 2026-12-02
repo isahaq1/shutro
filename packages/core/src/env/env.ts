@@ -53,6 +53,7 @@ import {
   hasPermission,
 } from '../recordset/security.js';
 import { type SequenceAdmin, sequenceAdmin } from '../recordset/sequence-admin.js';
+import { autonomously } from '../recordset/sequences.js';
 import { mapConstraintError } from '../recordset/sqlErrors.js';
 import type { ListLoaded, ModelName, ModelRef, RecordSet } from '../recordset/types.js';
 import type { Registry } from '../registry/registry.js';
@@ -551,7 +552,16 @@ export class Env<S = unknown> {
    */
   async #ensureEventTables(): Promise<void> {
     const driver = this.#runtime.driver;
-    await ensureEventTables(driver, (q) => driver.query(q));
+    // On the autonomous pool (Kosh request #45): this transaction holds a connection of the main pool already.
+    await ensureEventTables(driver, (q) =>
+      autonomously(driver, async (conn) => {
+        await conn.query({
+          text: "SELECT pg_advisory_xact_lock(hashtext('shutro.event_tables'))",
+          params: [],
+        });
+        return conn.query(q);
+      }),
+    );
   }
 
   #actor(): { uid: number; companyId: number; groups: readonly string[] } {

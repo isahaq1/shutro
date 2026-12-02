@@ -53,6 +53,14 @@ export interface Driver {
    * that `fn` is safe to repeat.
    */
   transaction<T>(options: TxOptions, fn: (conn: DriverConnection) => Promise<T>): Promise<T>;
+  /**
+   * Runs `fn` in a short read-committed transaction of its own, on a small pool kept apart from the main one
+   * (Kosh request #45). For work that must commit at once whatever the caller's transaction does — a standard
+   * sequence's number, a table made on first use — and that a caller runs **while holding** a connection of the
+   * main pool: taken from the main pool, a dozen such callers at once would each hold one connection and wait for
+   * another, and nothing would move again. Keep `fn` short: it never waits on the main pool's transactions.
+   */
+  autonomous?<T>(fn: (conn: DriverConnection) => Promise<T>): Promise<T>;
   /** `LISTEN` on a dedicated connection. Returns a function that stops listening. */
   listen(channel: string, onMessage: (payload: string) => void): Promise<() => Promise<void>>;
   /** Closes all connections, waiting up to `timeoutSeconds` (default 5) for running queries. */
@@ -84,6 +92,9 @@ export interface DriverOptions {
   readonly connectTimeoutSeconds?: number;
   readonly idleTimeoutSeconds?: number;
 }
+
+/** Connections of the autonomous pool: its transactions are one or two statements long. */
+const AUTONOMOUS_POOL = 2;
 
 const SETTING_NAME = /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$/;
 const MIN_GUARDED_LENGTH = 8;
@@ -163,8 +174,8 @@ export function createDriver(options: DriverOptions): Driver {
   const prepare = options.prepare ?? true;
   const guard = options.checkParamsInText ?? process.env['NODE_ENV'] !== 'production';
   const parseNumeric = options.parseNumeric ?? ((text: string): unknown => text);
-  const sql = postgres(options.url, {
-    max: options.max ?? 10,
+  const config = (max: number): postgres.Options<Record<string, postgres.PostgresType>> => ({
+    max,
     prepare,
     onnotice: options.onNotice ?? ((): void => {}),
     connection: { application_name: options.applicationName ?? 'shutro' },
@@ -191,6 +202,9 @@ export function createDriver(options: DriverOptions): Driver {
       },
     },
   });
+  const sql = postgres(options.url, config(options.max ?? 10));
+  /** The autonomous transactions' own pool, made on first use (see {@link Driver.autonomous}). */
+  let side: typeof sql | undefined;
 
   /**
    * postgres.js infers an array parameter's type from its first element, so an array of booleans is sent as a scalar
@@ -256,6 +270,17 @@ export function createDriver(options: DriverOptions): Driver {
     max: options.max ?? 10,
     query: (query) => run(sql, query),
 
+    async autonomous<T>(fn: (conn: DriverConnection) => Promise<T>): Promise<T> {
+      side ??= postgres(options.url, config(AUTONOMOUS_POOL));
+      try {
+        return (await side.begin('isolation level read committed', (tx) =>
+          fn(connection(tx)),
+        )) as T;
+      } catch (e) {
+        throw mapPostgresError(e);
+      }
+    },
+
     async transaction<T>(
       txOptions: TxOptions,
       fn: (conn: DriverConnection) => Promise<T>,
@@ -292,6 +317,9 @@ export function createDriver(options: DriverOptions): Driver {
       }
     },
 
-    end: (endOptions) => sql.end({ timeout: endOptions?.timeoutSeconds ?? 5 }),
+    end: async (endOptions) => {
+      const timeout = endOptions?.timeoutSeconds ?? 5;
+      await Promise.all([sql.end({ timeout }), side?.end({ timeout })]);
+    },
   };
 }

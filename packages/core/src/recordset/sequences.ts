@@ -4,7 +4,7 @@
  * `records.assignNumber()` for manual numbering.
  */
 
-import type { Driver } from '@shutro/driver-pg';
+import type { Driver, DriverConnection } from '@shutro/driver-pg';
 import {
   allocateStatement,
   formatNumber,
@@ -30,16 +30,39 @@ export const UNNUMBERED = '/';
 
 const ensured = new WeakSet<Driver>();
 
-/** Makes the counter table and the table of runtime formats on first use (outside the transaction). */
+/**
+ * Runs `fn` in a transaction of its own that commits at once: on the driver's autonomous pool when it has one
+ * (Kosh request #45 — never waiting on the main pool, which the caller may be holding), otherwise on the pool.
+ */
+export function autonomously<T>(
+  driver: Driver,
+  fn: (conn: DriverConnection) => Promise<T>,
+): Promise<T> {
+  return driver.autonomous !== undefined
+    ? driver.autonomous(fn)
+    : driver.transaction({ isolation: 'read committed' }, fn);
+}
+
+/**
+ * Makes the counter table and the table of runtime formats on first use (outside the transaction), once: callers
+ * at the same moment wait on an advisory lock rather than race to make them (`CREATE TABLE IF NOT EXISTS` is not
+ * safe against itself).
+ */
 export async function ensureSequenceTables(driver: Driver): Promise<void> {
   if (ensured.has(driver)) return;
-  const [row] = await driver.query<{ present: boolean }>({
-    text: `SELECT to_regclass('${SEQUENCE_TABLE}') IS NOT NULL AND to_regclass('${SEQUENCE_FORMAT_TABLE}') IS NOT NULL AS present`,
-    params: [],
+  await autonomously(driver, async (conn) => {
+    await conn.query({
+      text: "SELECT pg_advisory_xact_lock(hashtext('shutro.sequence_tables'))",
+      params: [],
+    });
+    const [row] = await conn.query<{ present: boolean }>({
+      text: `SELECT to_regclass('${SEQUENCE_TABLE}') IS NOT NULL AND to_regclass('${SEQUENCE_FORMAT_TABLE}') IS NOT NULL AS present`,
+      params: [],
+    });
+    if (row?.present !== true)
+      for (const statement of [...sequenceTableStatements(), ...sequenceFormatTableStatements()])
+        await conn.query(statement);
   });
-  if (row?.present !== true)
-    for (const statement of [...sequenceTableStatements(), ...sequenceFormatTableStatements()])
-      await driver.query(statement);
   ensured.add(driver);
 }
 
@@ -97,9 +120,9 @@ async function allocateNumbers(
     );
     const rows = definition.gapless
       ? await internals.query<{ first: number | string }>(statement) // row lock held until commit: no gaps
-      : await internals.driver.transaction({ isolation: 'read committed' }, (conn) =>
+      : await autonomously(internals.driver, (conn) =>
           conn.query<{ first: number | string }>(statement),
-        ); // committed at once: no blocking, gaps on rollback
+        ); // committed at once, on the autonomous pool: no blocking, gaps on rollback
     const first = Number(rows[0]?.first);
     const numbers = numbersFrom(definition, first, group.members.length);
     group.members.forEach((index, i) => {
