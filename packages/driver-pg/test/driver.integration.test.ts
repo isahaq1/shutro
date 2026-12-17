@@ -327,3 +327,48 @@ describe('boolean array parameters', () => {
     await db.end();
   });
 });
+
+describe('transactions under load (Kosh request #47)', () => {
+  test('a transaction never shares its connection with pooled queries, even when writes are back-pressured', async () => {
+    // postgres.js reserves a connection for sql.begin only when the BEGIN is written at once: queued behind a
+    // large pooled query (a back-pressured socket) or a full pipeline, it ran unreserved — UNSAFE_TRANSACTION, and
+    // the connection went back to the pool inside the open transaction, aborting other people's work (25P02).
+    const db = createDriver({ url: pg.url, max: 2 });
+    const padding = `/* ${'x'.repeat(40_000)} */`;
+    const failures: string[] = [];
+    const pooled = Array.from({ length: 60 }, () =>
+      db.query({ text: `SELECT 1 AS n ${padding}`, params: [] }).catch((e: unknown) => {
+        failures.push(`pooled: ${String((e as Error).message).slice(0, 120)}`);
+      }),
+    );
+    const transactions = Array.from({ length: 30 }, () =>
+      db
+        .transaction({}, async (conn) => {
+          const [a] = await conn.query<{ x: string }>({
+            text: 'SELECT txid_current()::text AS x',
+            params: [],
+          });
+          await conn.query({ text: `SELECT 1 ${padding}`, params: [] });
+          const [b] = await conn.query<{ x: string }>({
+            text: 'SELECT txid_current()::text AS x',
+            params: [],
+          });
+          if (a?.x !== b?.x) failures.push(`one transaction saw two ids: ${a?.x} and ${b?.x}`);
+        })
+        .catch((e: unknown) => {
+          failures.push(`transaction: ${String((e as Error).message).slice(0, 120)}`);
+        }),
+    );
+    await Promise.all([...pooled, ...transactions]);
+    // Afterwards no pooled connection is left inside a transaction.
+    for (let i = 0; i < 4; i++) {
+      const [state] = await db.query<{ open: boolean }>({
+        text: 'SELECT now() <> statement_timestamp() AS open',
+        params: [],
+      });
+      if (state?.open === true) failures.push('a pooled query ran inside a leftover transaction');
+    }
+    await db.end();
+    expect(failures).toEqual([]);
+  }, 120_000);
+});

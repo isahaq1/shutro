@@ -170,6 +170,12 @@ const CONNECTION_CODES = new Set([
   'CONNECT_TIMEOUT',
 ]);
 
+/** @internal Whether a raw postgres.js error means the connection itself is gone (not a failed statement). */
+export function isConnectionLost(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && CONNECTION_CODES.has(code);
+}
+
 function constraintMessage(
   kind: ConstraintKind,
   d: DriverErrorDetails,

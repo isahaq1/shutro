@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
-import { DriverError, mapPostgresError } from './errors.js';
+import { DriverError, isConnectionLost, mapPostgresError } from './errors.js';
 
 /** SQL ready to execute. `CompiledSql` from `@shutro/sql` satisfies this structurally. */
 export interface DriverQuery {
@@ -225,7 +225,7 @@ export function createDriver(options: DriverOptions): Driver {
     }
   };
 
-  const connection = (s: postgres.TransactionSql): DriverConnection => ({
+  const connection = (s: postgres.ReservedSql, depth = 0): DriverConnection => ({
     query: (query) => run(s, query),
     async *stream<R extends Row>(
       query: DriverQuery,
@@ -243,7 +243,17 @@ export function createDriver(options: DriverOptions): Driver {
       }
     },
     async savepoint<T>(fn: (conn: DriverConnection) => Promise<T>): Promise<T> {
-      return (await s.savepoint((sp) => fn(connection(sp)))) as T;
+      const name = `shutro_sp_${depth + 1}`;
+      await s.unsafe(`SAVEPOINT ${name}`);
+      let result: T;
+      try {
+        result = await fn(connection(s, depth + 1));
+      } catch (error) {
+        await s.unsafe(`ROLLBACK TO SAVEPOINT ${name}`).catch(() => undefined);
+        throw error;
+      }
+      await s.unsafe(`RELEASE SAVEPOINT ${name}`);
+      return result;
     },
     async copyIn(
       query: DriverQuery,
@@ -266,6 +276,49 @@ export function createDriver(options: DriverOptions): Driver {
     },
   });
 
+  /**
+   * Runs `fn` in a transaction on a connection of its own. `reserve()` hands out an idle connection, reserved before
+   * anything is sent, until it is released. postgres.js's `sql.begin` reserves its connection only when the BEGIN is
+   * written at once: queued behind other writes on a busy connection (a back-pressured socket, a full pipeline) it
+   * ran unreserved — UNSAFE_TRANSACTION — and the connection went back to the pool inside the open transaction,
+   * where other work ran and failed (25P02) (Kosh request #47). A connection that was lost is not released: the pool
+   * has already let it go.
+   */
+  const reservedTransaction = async <T>(
+    pool: typeof sql,
+    mode: string,
+    fn: (conn: DriverConnection) => Promise<T>,
+    settings: readonly (readonly [string, string])[] = [],
+  ): Promise<T> => {
+    const s = await pool.reserve();
+    let alive = true;
+    try {
+      await s.unsafe(`BEGIN ${mode}`);
+      try {
+        if (settings.length > 0) {
+          // One round-trip for all settings: SELECT set_config($1, $2, true), set_config($3, $4, true), …
+          const calls = settings
+            .map((_, i) => `set_config($${2 * i + 1}, $${2 * i + 2}, true)`)
+            .join(', ');
+          await s.unsafe(`SELECT ${calls}`, settings.flat(), { prepare });
+        }
+        const result = await fn(connection(s));
+        await s.unsafe('COMMIT');
+        return result;
+      } catch (error) {
+        await s.unsafe('ROLLBACK').catch((e: unknown) => {
+          if (isConnectionLost(e)) alive = false;
+        });
+        throw error;
+      }
+    } catch (error) {
+      if (isConnectionLost(error)) alive = false;
+      throw error;
+    } finally {
+      if (alive) s.release();
+    }
+  };
+
   return {
     max: options.max ?? 10,
     query: (query) => run(sql, query),
@@ -273,9 +326,7 @@ export function createDriver(options: DriverOptions): Driver {
     async autonomous<T>(fn: (conn: DriverConnection) => Promise<T>): Promise<T> {
       side ??= postgres(options.url, config(AUTONOMOUS_POOL));
       try {
-        return (await side.begin('isolation level read committed', (tx) =>
-          fn(connection(tx)),
-        )) as T;
+        return await reservedTransaction(side, 'isolation level read committed', fn);
       } catch (e) {
         throw mapPostgresError(e);
       }
@@ -288,16 +339,7 @@ export function createDriver(options: DriverOptions): Driver {
       const settings = settingsFor(txOptions);
       const mode = `isolation level ${txOptions.isolation ?? 'repeatable read'}${txOptions.readOnly ? ' read only' : ''}`;
       try {
-        return (await sql.begin(mode, async (tx) => {
-          if (settings.length > 0) {
-            // One round-trip for all settings: SELECT set_config($1, $2, true), set_config($3, $4, true), …
-            const calls = settings
-              .map((_, i) => `set_config($${2 * i + 1}, $${2 * i + 2}, true)`)
-              .join(', ');
-            await tx.unsafe(`SELECT ${calls}`, settings.flat(), { prepare });
-          }
-          return fn(connection(tx));
-        })) as T;
+        return await reservedTransaction(sql, mode, fn, settings);
       } catch (e) {
         throw mapPostgresError(e);
       }
