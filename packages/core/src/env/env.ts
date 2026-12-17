@@ -823,12 +823,20 @@ export class Env<S = unknown> {
     // RLS policies read shutro.su: the setting is scoped to the call (RFC 0014 §7.5).
     const wasSu = this.su || this.administrator; // administrators already pass RLS (shutro.su = 1)
     if (!wasSu) await this.#query(compile(sqlTag`SELECT set_config(${'shutro.su'}, ${'1'}, true)`));
+    const reset = () =>
+      this.#query(compile(sqlTag`SELECT set_config(${'shutro.su'}, ${'0'}, true)`));
+    let result: T;
     try {
-      return await fn(su);
-    } finally {
-      if (!wasSu)
-        await this.#query(compile(sqlTag`SELECT set_config(${'shutro.su'}, ${'0'}, true)`));
+      result = await fn(su);
+    } catch (error) {
+      // After a failed statement the transaction is aborted and the reset fails too (25P02): its error must not
+      // replace `fn`'s, or a serialization failure or deadlock is no longer retried and a constraint's message is
+      // lost (Kosh request #46). The setting is local to the transaction, which can then only roll back.
+      if (!wasSu) await reset().catch(() => undefined);
+      throw error;
     }
+    if (!wasSu) await reset();
+    return result;
   }
 
   async #query<R extends Row>(query: DriverQuery): Promise<readonly R[]> {

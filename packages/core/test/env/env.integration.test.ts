@@ -249,6 +249,41 @@ describe('retries (RFC 0003 §7.5)', () => {
     expect(result.error).toBeInstanceOf(SerializationFailureError);
   });
 
+  test('a serialization failure inside asSuperuser is still retried (Kosh request #46)', async () => {
+    await driver.query(compile(sql`INSERT INTO notes (body) VALUES (${'elevated'})`));
+    let attempts = 0;
+    await shutro.run(identity, async (env) => {
+      attempts++;
+      await env.asSuperuser({ reason: 'test' }, async (su) => {
+        await su.sql`SELECT n FROM notes WHERE body = ${'elevated'}`;
+        if (su.attempt === 1)
+          await shutro.run(
+            identity,
+            (o) => o.sql`UPDATE notes SET n = n + 1 WHERE body = ${'elevated'}`,
+          );
+        await su.sql`UPDATE notes SET n = n + 10 WHERE body = ${'elevated'}`;
+      });
+    });
+    expect(attempts).toBe(2);
+    const [row] = await driver.query<{ n: number }>(
+      compile(sql`SELECT n FROM notes WHERE body = ${'elevated'}`),
+    );
+    expect(row?.n).toBe(11);
+  });
+
+  test("a failed statement inside asSuperuser surfaces its own error, not the aborted transaction's", async () => {
+    const error = await shutro
+      .run(identity, (env) =>
+        env.asSuperuser(
+          { reason: 'test' },
+          (su) => su.sql`INSERT INTO notes (body) VALUES (${null})`,
+        ),
+      )
+      .catch((e: unknown) => e);
+    expect(String((error as Error).message)).toMatch(/null value|not-null|body/i);
+    expect(String((error as Error).message)).not.toMatch(/current transaction is aborted/);
+  });
+
   test('exhausted retries become ConcurrentUpdateError with the last error as cause', async () => {
     await driver.query(compile(sql`INSERT INTO notes (body) VALUES (${'hot'})`));
     let attempts = 0;
